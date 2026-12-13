@@ -1,0 +1,98 @@
+name: Android build
+
+# Builds the app from its source repository so the build runs on this account.
+# The code itself is not copied here: it is checked out from the source repo on
+# every run, so there is only ever one copy of it.
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: 'Branch, tag or commit in the source repository to build'
+        required: true
+        default: 'main'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  SOURCE_REPO: Bilal140202/sound-booster-android
+  EXPECTED_CERT_SHA256: 777b8d7f0e1fb717a44049cf32f4a5a4de5095894eb1041ee3fec9a94cae9b0c
+
+jobs:
+  build:
+    name: Build and check the APKs
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out the source
+        uses: actions/checkout@v4
+        with:
+          repository: Bilal140202/sound-booster-android
+          ref: ${{ github.event.inputs.source_ref || 'main' }}
+          token: ${{ secrets.SOURCE_READ_TOKEN || github.token }}
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+
+      - name: Restore the release signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.SOUNDBOOSTER_KEYSTORE_B64 }}
+          STORE_PASSWORD: ${{ secrets.SOUNDBOOSTER_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.SOUNDBOOSTER_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.SOUNDBOOSTER_KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "::error::no signing key in this run, so nothing will be published"
+            exit 1
+          fi
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/volumebooster-release.jks"
+          {
+            echo "SOUNDBOOSTER_KEYSTORE_PATH=$RUNNER_TEMP/volumebooster-release.jks"
+            echo "SOUNDBOOSTER_STORE_PASSWORD=$STORE_PASSWORD"
+            echo "SOUNDBOOSTER_KEY_ALIAS=$KEY_ALIAS"
+            echo "SOUNDBOOSTER_KEY_PASSWORD=$KEY_PASSWORD"
+          } >> "$GITHUB_ENV"
+
+      - name: Build debug and release APKs
+        run: gradle assembleDebug assembleRelease --stacktrace
+
+      - name: Check the release is signed with the app's own key
+        run: |
+          APK=$(ls app/build/outputs/apk/release/*.apk | head -1)
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$BT/aapt2" dump badging "$APK" | head -5
+          "$BT/apksigner" verify --print-certs "$APK" || { echo "::error::the release APK is not signed"; exit 1; }
+          GOT=$("$BT/apksigner" verify --print-certs "$APK" | awk -F': ' '/certificate SHA-256 digest/{print tolower($2); exit}')
+          if [ "$GOT" != "$EXPECTED_CERT_SHA256" ]; then
+            echo "::error::signed with the wrong key ($GOT); this would install as a second app"
+            exit 1
+          fi
+          echo "signed with the app's own key: $GOT"
+
+      - name: Collect the APKs
+        run: |
+          mkdir -p build-output
+          cp app/build/outputs/apk/debug/*.apk build-output/volumebooster-debug.apk
+          cp app/build/outputs/apk/release/*.apk build-output/volumebooster-release.apk
+          cd build-output
+          sha256sum *.apk > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload the APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: volumebooster-apks
+          path: build-output/
+          retention-days: 30
